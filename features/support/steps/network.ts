@@ -243,6 +243,24 @@ When('{string} boardcasts {string} over the reliable channel', function (this: W
   player.network.broadcast('reliable', message)
 })
 
+When('{string} auto-broadcasts over the {string} channel:', function (this: World, playerName: string, channel: string, json: string) {
+  const player = this.players.get(playerName)
+  if (player == null) {
+    throw new Error('no such player')
+  }
+  player.network.broadcastAuto(channel, JSON.parse(json))
+})
+
+When('{string} interest-broadcasts only to {string} over the {string} channel:', function (this: World, playerName: string, targetName: string, channel: string, json: string) {
+  const player = this.players.get(playerName)
+  const target = this.players.get(targetName)
+  if (player == null || target == null) {
+    throw new Error('no such player')
+  }
+  const targetID = target.network.id
+  player.network.interestBroadcastAuto(channel, JSON.parse(json), peer => peer.id === targetID)
+})
+
 When('{string} disconnects', async function (this: World, playerName: string) {
   const player = this.players.get(playerName)
   if (player == null) {

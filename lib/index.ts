@@ -30,3 +30,5 @@ export const DefaultDataChannels: { [label: string]: RTCDataChannelInit } = {
 }
 
 export { default as Network } from './network'
+export { JSONSerializer, JSONTag } from './serializer'
+export type { Serializer } from './serializer'

@@ -5,6 +5,7 @@ import { LobbyListEntry, LobbySettings, PeerConfiguration } from './types'
 import Signaling, { SignalingError } from './signaling'
 import Peer from './peer'
 import Credentials from './credentials'
+import { JSONSerializer, Serializer } from './serializer'
 
 interface NetworkListeners {
   ready: () => void | Promise<void>
@@ -19,7 +20,10 @@ interface NetworkListeners {
   disconnected: (peer: Peer) => void | Promise<void>
   signalingreconnected: () => void | Promise<void>
   failed: () => void | Promise<void>
-  message: (peer: Peer, channel: string, data: string | Blob | ArrayBuffer | ArrayBufferView) => void | Promise<void>
+  // For send()/broadcast() `data` is raw (string | Blob | ArrayBuffer |
+  // ArrayBufferView); for sendJSON()/broadcastJSON() it is the auto-decoded
+  // value (any JSON type). Typed `unknown` to cover both — narrow before use.
+  message: (peer: Peer, channel: string, data: unknown) => void | Promise<void>
   close: (reason?: string) => void | Promise<void>
   rtcerror: (e: Event) => void | Promise<void> // TODO: Figure out how to make this e type be RTCErrorEvent
   signalingerror: (e: SignalingError) => void | Promise<void>
@@ -31,6 +35,14 @@ export default class Network extends EventEmitter<NetworkListeners> {
   private readonly signaling: Signaling
   private readonly credentials: Credentials
   public dataChannels: { [label: string]: RTCDataChannelInit } = DefaultDataChannels
+
+  /**
+   * Serializer used by sendJSON()/broadcastJSON(). Defaults to a zero-dependency
+   * JSON serializer; assign a binary serializer (e.g. `@msgpack/msgpack`'s
+   * `{ encode, decode }`) to compact the wire format. Both peers must use a
+   * compatible serializer.
+   */
+  public serializer: Serializer = JSONSerializer
 
   public log: (...data: any[]) => void = (...args: any[]) => {} // console.log
 
@@ -151,6 +163,95 @@ export default class Network extends EventEmitter<NetworkListeners> {
       throw new Error('unknown channel ' + channel)
     }
     this.peers.forEach(peer => peer.send(channel, data))
+  }
+
+  /**
+   * Send a JSON-compatible value to a specific peer. The value is serialized to
+   * binary (see {@link serializer}) and auto-decoded on the receiving side
+   * before the `message` event fires.
+   */
+  sendJSON (channel: string, peerID: string, data: unknown): void {
+    if (!(channel in this.dataChannels)) {
+      throw new Error('unknown channel ' + channel)
+    }
+    if (this.peers.has(peerID)) {
+      this.peers.get(peerID)?.sendEncoded(channel, data)
+    }
+  }
+
+  /**
+   * Broadcast a JSON-compatible value to all connected peers. See {@link sendJSON}.
+   */
+  broadcastJSON (channel: string, data: unknown): void {
+    if (!(channel in this.dataChannels)) {
+      throw new Error('unknown channel ' + channel)
+    }
+    this.peers.forEach(peer => peer.sendEncoded(channel, data))
+  }
+
+  /**
+   * Send a JSON-compatible value to a specific peer using the automatic schema
+   * codec — zero config, no schema declarations, and far more compact than
+   * sendJSON for repeated message shapes. The receiving `message` event fires
+   * with the decoded value.
+   */
+  sendAuto (channel: string, peerID: string, data: unknown): void {
+    if (!(channel in this.dataChannels)) {
+      throw new Error('unknown channel ' + channel)
+    }
+    if (this.peers.has(peerID)) {
+      this.peers.get(peerID)?.sendAuto(channel, data)
+    }
+  }
+
+  /**
+   * Broadcast a JSON-compatible value to all connected peers using the automatic
+   * schema codec. See {@link sendAuto}.
+   */
+  broadcastAuto (channel: string, data: unknown): void {
+    if (!(channel in this.dataChannels)) {
+      throw new Error('unknown channel ' + channel)
+    }
+    this.peers.forEach(peer => peer.sendAuto(channel, data))
+  }
+
+  /**
+   * Broadcast only to peers the `interested` predicate accepts — area-of-interest
+   * / relevance filtering. Use it to avoid the full O(N) mesh fan-out: send a
+   * packet just to the peers that care about it (spatially near, same team, same
+   * region, …). The predicate runs once per connected peer; track whatever state
+   * it needs (e.g. positions received from peers) keyed by `peer.id`.
+   *
+   * @example
+   * // only peers within 500 units of the sender
+   * network.interestBroadcast('unreliable', state, peer => near(positions.get(peer.id)))
+   */
+  interestBroadcast (channel: string, data: string | Blob | ArrayBuffer | ArrayBufferView, interested: (peer: Peer) => boolean): void {
+    if (!(channel in this.dataChannels)) {
+      throw new Error('unknown channel ' + channel)
+    }
+    this.peers.forEach(peer => {
+      if (interested(peer)) {
+        peer.send(channel, data)
+      }
+    })
+  }
+
+  /**
+   * Like {@link interestBroadcast}, but encodes the value with the automatic
+   * schema codec (see {@link sendAuto}). This is the recommended path for game
+   * state: interest filtering cuts the number of recipients while the binary
+   * codec cuts the bytes per recipient — the two savings compound.
+   */
+  interestBroadcastAuto (channel: string, data: unknown, interested: (peer: Peer) => boolean): void {
+    if (!(channel in this.dataChannels)) {
+      throw new Error('unknown channel ' + channel)
+    }
+    this.peers.forEach(peer => {
+      if (interested(peer)) {
+        peer.sendAuto(channel, data)
+      }
+    })
   }
 
   /**

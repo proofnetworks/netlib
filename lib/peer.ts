@@ -1,6 +1,8 @@
 import Network from './network'
 import Signaling, { SignalingError } from './signaling'
 import Latency from './latency'
+import { JSONTag } from './serializer'
+import AutoSchema, { TagDefine, TagUse, TagSchemaless } from './autoschema'
 import { PeerConfiguration, SignalingPacketTypes } from './types'
 
 const LatencyRestartIceThreshold = 1000 // ms
@@ -25,6 +27,7 @@ export default class Peer {
 
   public latency: Latency = new Latency(this)
   private lastMessageReceivedAt: number = 0
+  private readonly autoSchema: AutoSchema = new AutoSchema()
 
   private politenessTimeout?: ReturnType<typeof setTimeout>
   private readonly reportLatencyEventTimeouts: Array<ReturnType<typeof setTimeout>> = []
@@ -110,9 +113,45 @@ export default class Peer {
       })
       chan.addEventListener('message', e => {
         this.lastMessageReceivedAt = performance.now()
-        if (label !== 'control') {
-          this.network.emit('message', this, label, e.data)
+        if (label === 'control') {
+          // Auto-schema acks ride the reliable control channel; let Latency
+          // handle everything else (ping/pong).
+          if (e.data instanceof ArrayBuffer) {
+            const bytes = new Uint8Array(e.data)
+            if (AutoSchema.isAck(bytes)) {
+              this.autoSchema.applyAck(bytes)
+            }
+          }
+          return
         }
+        let data = e.data
+        // Decode tagged binary frames by their leading byte; untagged data is
+        // passed through raw, exactly as send()/broadcast() delivered it.
+        if (data instanceof ArrayBuffer) {
+          const bytes = new Uint8Array(data)
+          const tag = bytes.length > 0 ? bytes[0] : -1
+          if (tag === JSONTag) {
+            // sendJSON(): serializer-encoded value.
+            try {
+              data = this.network.serializer.decode(bytes.subarray(1))
+            } catch (err) {
+              this.network.log('failed to decode tagged message', err)
+            }
+          } else if (tag === TagDefine || tag === TagUse || tag === TagSchemaless) {
+            // sendAuto(): self-synchronising schema dictionary.
+            try {
+              const { value, ackId } = this.autoSchema.decode(bytes)
+              data = value
+              const control = this.channels.control
+              if (ackId !== null && control?.readyState === 'open') {
+                control.send(AutoSchema.ackFrame(ackId))
+              }
+            } catch (err) {
+              this.network.log('failed to decode auto-schema message', err)
+            }
+          }
+        }
+        this.network.emit('message', this, label, data)
       })
       this.channels[label] = chan
     }
@@ -318,6 +357,40 @@ export default class Peer {
     const chan = this.channels[channel]
     if (chan.readyState === 'open') {
       chan.send(data as any)
+    }
+  }
+
+  /**
+   * Serialize a JSON-compatible value with the network's serializer, prefix it
+   * with {@link JSONTag}, and send it. The receiver auto-decodes it back to the
+   * original value before emitting the `message` event.
+   */
+  sendEncoded (channel: string, data: unknown): void {
+    if (!(channel in this.channels)) {
+      throw new Error('unknown channel ' + channel)
+    }
+    const chan = this.channels[channel]
+    if (chan.readyState === 'open') {
+      const payload = this.network.serializer.encode(data)
+      const tagged = new Uint8Array(payload.length + 1)
+      tagged[0] = JSONTag
+      tagged.set(payload, 1)
+      chan.send(tagged)
+    }
+  }
+
+  /**
+   * Send a JSON-compatible value using the automatic, zero-config schema codec.
+   * Object key shapes are interned and synced in-band, so repeated messages drop
+   * their field names. The receiver auto-decodes back to the original value.
+   */
+  sendAuto (channel: string, data: unknown): void {
+    if (!(channel in this.channels)) {
+      throw new Error('unknown channel ' + channel)
+    }
+    const chan = this.channels[channel]
+    if (chan.readyState === 'open') {
+      chan.send(this.autoSchema.encode(data))
     }
   }
 
